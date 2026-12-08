@@ -160,6 +160,11 @@ public:
             num_descriptors > device->MaxPushDescriptors() || UsesUpdateAfterBindPool()) {
             return false;
         }
+        // Mesa ANV's push descriptor init copies the full push descriptor state via memmove on
+        // every draw, saturating VulkanWorker even though bufferlessPushDescriptors is true.
+        if (device->GetDriverID() == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) {
+            return false;
+        }
         return !device->IsExtDescriptorBufferSupported() ||
                device->DescriptorBufferProperties().bufferlessPushDescriptors;
     }
