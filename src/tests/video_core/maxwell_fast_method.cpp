@@ -25,6 +25,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/kernel.h"
 #include "core/memory.h"
+#include "shader_recompiler/exception.h"
 #include "tests/core/system_test_context.h"
 #include "video_core/control/channel_state.h"
 #include "video_core/dirty_flags.h"
@@ -2108,7 +2109,11 @@ public:
     void Draw(bool, u32) override {}
     void DrawTexture() override {}
     void Clear(u32) override {}
-    void DispatchCompute() override {}
+    void DispatchCompute() override {
+        if (dispatch_compute) {
+            dispatch_compute();
+        }
+    }
     void ResetCounter(VideoCommon::QueryType) override {}
     void BindGraphicsUniformBuffer(size_t, u32, GPUVAddr, u32) override {}
     void DisableGraphicsUniformBuffer(size_t, u32) override {}
@@ -2149,9 +2154,35 @@ public:
     Tegra::MemoryManager& memory;
     std::vector<Report> reports;
     std::optional<std::pair<GPUVAddr, u32>> owed_word;
+    std::function<void()> dispatch_compute;
 };
 
 } // Anonymous namespace
+
+TEST_CASE("Legacy compute launch rejects a shader capture error",
+          "[video_core][legacy_compute_capture]") {
+    Fixture f;
+    MappedPages pages{f};
+    FencedReports rasterizer{f.memory};
+    Tegra::Engines::KeplerCompute compute{f.memory};
+    compute.BindRasterizer(&rasterizer);
+    compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch_desc_loc),
+                       static_cast<u32>(MappedPages::gpu_address >> 8), true);
+    const auto launch = [&] {
+        compute.CallMethod(f.system, KEPLER_COMPUTE_REG_INDEX(launch), 0, true);
+    };
+    u32 captures{};
+    rasterizer.dispatch_compute = [&] {
+        ++captures;
+        throw Shader::RuntimeError("Shader capture rejected");
+    };
+    REQUIRE_NOTHROW(launch());
+    REQUIRE(captures == 1);
+
+    rasterizer.dispatch_compute = [&] { ++captures; };
+    REQUIRE_NOTHROW(launch());
+    CHECK(captures == 2);
+}
 
 TEST_CASE("Split tells guest memory writes from what only the GPU caches hold",
           "[video_core][gpu_split_dependencies]") {
@@ -2639,12 +2670,17 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(acquire(Equal, 5));
     CHECK(acquire(Mask, 4));
     drains(0);
-    // Not met by what the word settles at: it drains as before and waits. A poll passes once
-    // memory meets it, without a drain.
+    // Not met by what the word settles at: reports NotMet (no operation drain) and waits; polls
+    // while still unmet stay on the 1 ms valve without draining, and a poll passes once memory
+    // meets it, without a drain.
     const u64 operations = stats.drain_operation.load();
+    const u64 not_met = stats.trigger_not_met.load();
     CHECK_FALSE(acquire(Equal, 6));
-    CHECK(stats.drain_operation.load() == operations + 1);
+    CHECK(stats.drain_operation.load() == operations);
+    CHECK(stats.trigger_not_met.load() == not_met + 1);
     drains(1);
+    CHECK_FALSE(dma_pusher.puller.ResumeAcquire(dma_pusher));
+    drains(0);
     f.memory.Write<u32>(word, 6);
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
@@ -2780,15 +2816,34 @@ TEST_CASE("Split front passes equal and mask acquires only on what their word se
     CHECK(dma_pusher.puller.ResumeAcquire(dma_pusher));
     drains(0);
 
-    // GPU acquires read a word mirrored releases go beside from the mirror shadow.
-    const u64 elsewhere = unsettled(AcquireUnsettled::Elsewhere);
+    // GPU acquires read a diverted word from the mirror shadow without draining when no write is queued.
     Tegra::Nx2AddSemaphoreRegion(word & ~GPUVAddr{0xfff});
     Tegra::Nx2MirrorShadow::Get().NoteDirectRelease(word_device, word);
     CHECK(acquire(Equal, 11));
-    drains(1);
-    CHECK(unsettled(AcquireUnsettled::Elsewhere) == elsewhere + 1);
+    drains(0);
     Tegra::Nx2MirrorShadow::Get().Clear();
     Tegra::Nx2RemoveSemaphoreRegion(word & ~GPUVAddr{0xfff});
+
+    // SettledWordAt reports Elsewhere on the syncpoint shim while an increment is in flight.
+    f.memory.SetNativeSyncpointShim(word);
+    release = false;
+    split.Defer(
+        [&release] {
+            while (!release.load()) {
+                std::this_thread::yield();
+            }
+        },
+        0, VideoCommon::GpuSplit::Writes::Noted);
+    split.NoteSyncpointIncrement(0, VideoCommon::GpuSplit::Landing::AtRun);
+    split.Publish();
+    {
+        AcquireUnsettled why{};
+        CHECK_FALSE(split.SettledWordAt(f.memory, word, word_device, why));
+        CHECK(why == AcquireUnsettled::Elsewhere);
+    }
+    release = true;
+    split.Drain(VideoCommon::DrainSite::Other);
+    f.memory.SetNativeSyncpointShim(0);
 
     // A list word the back owes reads as its placeholder until it lands (Nx2NoteOwedListWord),
     // bit 31 set: what memory holds there decides nothing.
